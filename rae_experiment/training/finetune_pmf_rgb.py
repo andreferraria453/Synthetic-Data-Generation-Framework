@@ -1,4 +1,4 @@
-"""Fine-tune official pMF-L/32 on the original RF100 RGB splits."""
+"""Fine-tune official pMF on the original RF100 RGB splits."""
 
 import argparse
 from contextlib import contextmanager
@@ -20,7 +20,7 @@ from torchvision.utils import save_image
 from ..any_to_any.data import build_manifest
 from ..any_to_any.metrics import frechet, pixels
 from . import pmf_official
-from .pmf_official import add_lora, load_model, load_perceptual, meanflow_loss
+from .pmf_official import PROFILES, add_lora, load_model, load_perceptual, meanflow_loss
 
 
 class RF100RGB(Dataset):
@@ -53,14 +53,14 @@ def rng(seed):
 
 
 @torch.no_grad()
-def generate(net, count, seed, batch_size):
+def generate(net, count, seed, batch_size, profile):
     noise = rng(seed)
     for offset in range(0, count, batch_size):
         n = min(batch_size, count - offset)
-        z = 4 * torch.randn((n, 3, 512, 512), device="cuda", generator=noise)
+        z = profile.noise * torch.randn((n, 3, 512, 512), device="cuda", generator=noise)
         t = z.new_ones(n)
         y = torch.full((n,), 821, device=z.device, dtype=torch.long)
-        u, _ = net(z, t, t, 7.5 * t, 0.2 * t, 0.6 * t, y)
+        u, _ = net(z, t, t, profile.omega * t, profile.guidance_min * t, profile.guidance_max * t, y)
         yield z - u  # Official one-step solver, t=1, r=0.
 
 
@@ -78,7 +78,7 @@ def use_ema(parameters, ema):
                 p.copy_(value)
 
 
-def epoch(net, loader, perceptual, seed, parameters, ema, optimizer=None):
+def epoch(net, loader, perceptual, seed, parameters, ema, profile, optimizer=None):
     net.train(optimizer is not None)
     noise = rng(seed)
     sums = torch.zeros(4, device="cuda")
@@ -96,7 +96,7 @@ def epoch(net, loader, perceptual, seed, parameters, ema, optimizer=None):
         diagonal = positions < group_size // 2
         with torch.set_grad_enabled(optimizer is not None):
             loss, parts = meanflow_loss(net, x, perceptual, noise, diagonal,
-                                        positions < dropout_count, seed + step)
+                                        positions < dropout_count, seed + step, profile)
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Nonfinite MeanFlow loss at batch {step + 1}")
         sums += torch.cat((loss.detach().view(1), parts.detach())) * len(x)
@@ -125,7 +125,7 @@ def probe(net, x):
     return evaluate, t
 
 
-def preflight(net, x, adapters, perceptual, baseline):
+def preflight(net, x, adapters, perceptual, baseline, profile):
     torch.cuda.reset_peak_memory_stats()
     evaluate, t = probe(net, x)
     params = list(adapters.values())
@@ -140,7 +140,8 @@ def preflight(net, x, adapters, perceptual, baseline):
     for offset in range(0, 16, len(x)):
         mask = torch.arange(offset, offset + len(x), device=x.device) < 8
         dropped = torch.arange(offset, offset + len(x), device=x.device) < 2
-        loss, parts = meanflow_loss(net, x, perceptual, rng(42 + offset), mask, dropped, 42 + offset)
+        loss, parts = meanflow_loss(net, x, perceptual, rng(42 + offset), mask, dropped,
+                                    42 + offset, profile)
         if not torch.isfinite(loss) or not torch.isfinite(parts).all():
             raise FloatingPointError("Nonfinite preflight loss")
         (loss * (len(x) / 16)).backward()
@@ -216,6 +217,7 @@ def main():
     for name in ("torch-repo", "jax-repo", "checkpoint", "dataset", "output"):
         parser.add_argument(f"--{name}", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--microbatch", type=int, choices=(1, 2, 4, 8, 16), default=1)
+    parser.add_argument("--variant", choices=PROFILES, default="L/32")
     parser.add_argument("--allow-other-gpu", action="store_true",
                         help="Permit preflight and training on a CUDA GPU other than the RTX A6000.")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -223,6 +225,7 @@ def main():
     mode.add_argument("--train", action="store_true")
     parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
+    profile = PROFILES[args.variant]
 
     if not torch.cuda.is_available():
         raise RuntimeError("Select a CUDA GPU runtime.")
@@ -234,6 +237,7 @@ def main():
     valid = RF100RGB(args.dataset, manifest["valid"])
     signature = {
         "checkpoint": str(args.checkpoint),
+        "variant": args.variant,
         "dataset_sha256": hashlib.sha256(json.dumps(manifest).encode()).hexdigest(),
         "microbatch": args.microbatch, "gpu": torch.cuda.get_device_name(),
         "torch": str(torch.__version__),
@@ -251,14 +255,14 @@ def main():
         marker.unlink(missing_ok=True)
 
     torch.manual_seed(42)
-    net = load_model(args.torch_repo, args.checkpoint).cuda()
-    perceptual = load_perceptual(args.jax_repo)
+    net = load_model(args.torch_repo, args.checkpoint, profile).cuda()
+    perceptual = load_perceptual(args.jax_repo, profile)
     if args.preflight:
         x = next(iter(batches(train, args.microbatch))).cuda()
         evaluate, t = probe(net, x)
         with torch.no_grad():
             baseline = evaluate(x, t)
-        report = preflight(net, x, add_lora(net), perceptual, baseline)
+        report = preflight(net, x, add_lora(net), perceptual, baseline, profile)
         json_file(marker, {"protocol": signature, **report})
         print(json.dumps(report, indent=2), flush=True)
         return
@@ -289,17 +293,17 @@ def main():
         report = {"epoch": number}
         if number:
             report["train"] = epoch(net, batches(train, args.microbatch, 42 + number), perceptual,
-                                    10000 * number, params, ema, optimizer)
+                                    10000 * number, params, ema, profile, optimizer)
         report["train_seconds"] = perf_counter() - begin if number else 0.0
         with use_ema(params, ema):
-            report["valid"] = epoch(net, batches(valid, args.microbatch), perceptual, 123, params, ema)
+            report["valid"] = epoch(net, batches(valid, args.microbatch), perceptual, 123, params, ema, profile)
         target = args.output / f"epoch_{number:03d}"
         print(json.dumps(report), flush=True)
         if number % 5 == 0:
             with use_ema(params, ema):
                 net.eval()
                 count = 1000 if number % 10 == 0 else 16
-                fake = torch.cat([pixels(x).cpu() for x in generate(net, count, 456, 2)])
+                fake = torch.cat([pixels(x).cpu() for x in generate(net, count, 456, 2, profile)])
             save_image(fake[:16].float() / 255, target.with_suffix(".png"), nrow=4)
             if number % 10 == 0:
                 report.update(metrics=metrics(real, fake), generated=count, real=len(real))

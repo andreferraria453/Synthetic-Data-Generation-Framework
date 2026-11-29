@@ -1,6 +1,7 @@
 """Bridge the official pMF Torch network and JAX training assets."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import importlib
 import math
 import re
@@ -9,6 +10,23 @@ import sys
 import numpy as np
 import torch
 from torch import nn
+
+
+@dataclass(frozen=True)
+class PMFProfile:
+    model: str
+    p_mean: float
+    noise: float
+    perceptual_max_t: float
+    omega: float
+    guidance_min: float
+    guidance_max: float
+
+
+PROFILES = {
+    "L/32": PMFProfile("pmfDiT_L_32", 0.0, 4.0, 0.6, 7.5, 0.2, 0.6),
+    "B/32": PMFProfile("pmfDiT_B_32", 0.8, 2.0, 0.8, 6.5, 0.1, 0.7),
+}
 
 
 @contextmanager
@@ -27,13 +45,13 @@ def upstream_imports(root):
         sys.modules.update(saved)
 
 
-def load_model(torch_root, checkpoint):
+def load_model(torch_root, checkpoint, profile):
     from flax.training import checkpoints
     from flax.traverse_util import flatten_dict
 
     with upstream_imports(torch_root):
         architecture = importlib.import_module("models.pmfDiT")
-    net = architecture.pmfDiT_L_32(eval_mode=False)
+    net = getattr(architecture, profile.model)(eval_mode=False)
     state = checkpoints.restore_checkpoint(str(checkpoint), target=None)
     if not isinstance(state, dict) or "params" not in state or "ema_params" not in state:
         raise ValueError("Expected the extracted official full Flax checkpoint.")
@@ -91,7 +109,7 @@ def add_lora(net):
     return {name: p for name, p in net.named_parameters() if p.requires_grad}
 
 
-def load_perceptual(jax_root):
+def load_perceptual(jax_root, profile):
     import jax
     import jax.numpy as jnp
     from types import SimpleNamespace
@@ -112,8 +130,8 @@ def load_perceptual(jax_root):
 
     def objective(pred, target, t, key):
         lpips, conv = original(pred, target, key)
-        lpips = jnp.where(t < 0.6, lpips, 0.)
-        conv = jnp.where(t < 0.6, conv, 0.)
+        lpips = jnp.where(t < profile.perceptual_max_t, lpips, 0.)
+        conv = jnp.where(t < profile.perceptual_max_t, conv, 0.)
         lpips = lpips / jax.lax.stop_gradient(lpips + 0.01)
         conv = conv / jax.lax.stop_gradient(conv + 0.01)
         return (0.4 * lpips + 0.1 * conv).mean()
@@ -133,15 +151,15 @@ def load_perceptual(jax_root):
     return evaluate
 
 
-def meanflow_loss(net, x, perceptual, rng, diagonal, dropped, seed):
+def meanflow_loss(net, x, perceptual, rng, diagonal, dropped, seed, profile):
     n = len(x)
     rand = lambda: torch.rand(n, device=x.device, generator=rng)
     normal = torch.randn((2, n), device=x.device, generator=rng)
-    t, r = (0.8 * normal).sigmoid()
+    t, r = (0.8 * normal + profile.p_mean).sigmoid()
     r = torch.where(diagonal, t, r)
     t, r = torch.maximum(t, r), torch.minimum(t, r)
     wide = lambda v: v[:, None, None, None]
-    noise = 4 * torch.randn(x.shape, device=x.device, generator=rng)
+    noise = profile.noise * torch.randn(x.shape, device=x.device, generator=rng)
     z = torch.lerp(x, noise, wide(t))
     instantaneous = (z - x) / wide(t.clamp_min(0.05))
     one, zero = torch.ones_like(t), torch.zeros_like(t)
