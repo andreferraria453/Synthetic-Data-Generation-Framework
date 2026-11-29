@@ -20,11 +20,15 @@ from torchvision.utils import save_image
 from ..any_to_any.data import build_manifest
 from ..any_to_any.metrics import frechet, pixels
 from . import pmf_official
+from . import pmf_torch_backend
 from .pmf_official import PROFILES, add_lora, load_model, load_perceptual, meanflow_loss
 
 
 # Checkpoints from e520eed use the same optimizer, EMA and effective objective.
-PREVIOUS_CODE_SHA256 = "4cbb5f40c9747869e63710c4ed5c1ba9dd7315abec317b3ea97c11c7437418d2"
+PREVIOUS_CODE_SHA256 = (
+    "4cbb5f40c9747869e63710c4ed5c1ba9dd7315abec317b3ea97c11c7437418d2",
+    "07a27b564e0912d4ae2116c72ec74857d1c4cf4f02334be5b8e558ba836152db",
+)
 
 
 class RF100RGB(Dataset):
@@ -85,7 +89,7 @@ def use_ema(parameters, ema):
                 p.copy_(value)
 
 
-def epoch(net, loader, perceptual, seed, parameters, ema, profile, optimizer=None):
+def epoch(net, loader, objective, seed, parameters, ema, optimizer=None):
     net.train(optimizer is not None)
     noise = rng(seed)
     sums = torch.zeros(4, device="cuda")
@@ -104,8 +108,7 @@ def epoch(net, loader, perceptual, seed, parameters, ema, profile, optimizer=Non
         positions = torch.arange(offset, offset + len(x), device=x.device)
         diagonal = positions < group_size // 2
         with torch.set_grad_enabled(optimizer is not None):
-            loss, parts = meanflow_loss(net, x, perceptual, noise, diagonal,
-                                        positions < dropout_count, seed + step, profile)
+            loss, parts = objective(x, noise, diagonal, positions < dropout_count, seed + step)
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Nonfinite MeanFlow loss at batch {step + 1}")
         sums += torch.cat((loss.detach().view(1), parts.detach())) * len(x)
@@ -135,8 +138,9 @@ def probe(net, x):
     return evaluate, t
 
 
-def preflight(net, x, adapters, perceptual, baseline, profile):
+def preflight(net, x, adapters, objective, baseline):
     torch.cuda.reset_peak_memory_stats()
+    started = perf_counter()
     evaluate, t = probe(net, x)
     params = list(adapters.values())
     optimizer = torch.optim.AdamW(params, lr=1e-4)
@@ -150,8 +154,7 @@ def preflight(net, x, adapters, perceptual, baseline, profile):
     for offset in range(0, 16, len(x)):
         mask = torch.arange(offset, offset + len(x), device=x.device) < 8
         dropped = torch.arange(offset, offset + len(x), device=x.device) < 2
-        loss, parts = meanflow_loss(net, x, perceptual, rng(42 + offset), mask, dropped,
-                                    42 + offset, profile)
+        loss, parts = objective(x, rng(42 + offset), mask, dropped, 42 + offset)
         if not torch.isfinite(loss) or not torch.isfinite(parts).all():
             raise FloatingPointError("Nonfinite preflight loss")
         (loss * (len(x) / 16)).backward()
@@ -182,6 +185,7 @@ def preflight(net, x, adapters, perceptual, baseline, profile):
             errors.append(relative)
     torch.cuda.synchronize()
     return {"initial_max_abs": 0.0, "jvp_relative_error_u_v": errors,
+            "preflight_seconds": perf_counter() - started,
             "gradient_norm_max_b": float(torch.stack(gradients).max()),
             "trainable_parameters": sum(p.numel() for p in params),
             "peak_allocated_mib": torch.cuda.max_memory_allocated() / 2**20,
@@ -226,8 +230,11 @@ def metrics(real, fake):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("torch-repo", "jax-repo", "checkpoint", "dataset", "output"):
+    for name in ("torch-repo", "checkpoint", "dataset", "output"):
         parser.add_argument(f"--{name}", type=lambda path: Path(path).resolve(), required=True)
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--jax-repo", type=lambda path: Path(path).resolve())
+    backend.add_argument("--torch-training-repo", type=lambda path: Path(path).resolve())
     parser.add_argument("--microbatch", type=int, choices=(1, 2, 4, 8, 16), default=1)
     parser.add_argument("--variant", choices=PROFILES, default="L/32")
     parser.add_argument("--allow-other-gpu", action="store_true",
@@ -256,10 +263,16 @@ def main():
         "code_sha256": hashlib.sha256(Path(__file__).read_bytes()
                                       + Path(pmf_official.__file__).read_bytes()).hexdigest(),
     }
-    for name in ("torch", "jax"):
+    repo_names = ("torch", "torch_training") if args.torch_training_repo else ("torch", "jax")
+    for name in repo_names:
         signature[f"{name}_revision"] = subprocess.check_output(
             ["git", "-C", str(getattr(args, f"{name}_repo")), "rev-parse", "HEAD"], text=True,
         ).strip()
+    if args.torch_training_repo:
+        if signature["torch_training_revision"] != pmf_torch_backend.REVISION:
+            raise ValueError(f"Expected third-party revision {pmf_torch_backend.REVISION}.")
+        signature["torch_backend_sha256"] = hashlib.sha256(
+            Path(pmf_torch_backend.__file__).read_bytes()).hexdigest()
     marker = args.output / "preflight.json"
     if args.train and (not marker.is_file() or json.loads(marker.read_text())["protocol"] != signature):
         raise RuntimeError("Run --preflight with the same dataset, checkpoint, repos, GPU and microbatch.")
@@ -268,13 +281,19 @@ def main():
 
     torch.manual_seed(42)
     net = load_model(args.torch_repo, args.checkpoint, profile).cuda()
-    perceptual = load_perceptual(args.jax_repo, profile)
+    if args.torch_training_repo:
+        objective = pmf_torch_backend.load_objective(args.torch_training_repo, net, profile)
+    else:
+        perceptual = load_perceptual(args.jax_repo, profile)
+
+        def objective(x, noise, diagonal, dropped, seed):
+            return meanflow_loss(net, x, perceptual, noise, diagonal, dropped, seed, profile)
     if args.preflight:
         x = next(iter(batches(train, args.microbatch))).cuda()
         evaluate, t = probe(net, x)
         with torch.no_grad():
             baseline = evaluate(x, t)
-        report = preflight(net, x, add_lora(net), perceptual, baseline, profile)
+        report = preflight(net, x, add_lora(net), objective, baseline)
         json_file(marker, {"protocol": signature, **report})
         print(json.dumps(report, indent=2), flush=True)
         return
@@ -286,7 +305,10 @@ def main():
     start = 0
     if args.resume:
         state = torch.load(args.resume, map_location="cpu", weights_only=True)
-        if (state["protocol"] not in (signature, signature | {"code_sha256": PREVIOUS_CODE_SHA256})
+        compatible = [signature]
+        if args.jax_repo:
+            compatible.extend(signature | {"code_sha256": old} for old in PREVIOUS_CODE_SHA256)
+        if (state["protocol"] not in compatible
                 or tuple(state["online"]) != tuple(adapters)
                 or tuple(state["ema"]) != tuple(adapters)):
             raise ValueError("Checkpoint protocol or adapter names do not match.")
@@ -305,11 +327,11 @@ def main():
         print(f"Época {number}/50", flush=True)
         report = {"epoch": number}
         if number:
-            report["train"] = epoch(net, batches(train, args.microbatch, 42 + number), perceptual,
-                                    10000 * number, params, ema, profile, optimizer)
+            report["train"] = epoch(net, batches(train, args.microbatch, 42 + number), objective,
+                                    10000 * number, params, ema, optimizer)
         report["train_seconds"] = perf_counter() - begin if number else 0.0
         with use_ema(params, ema):
-            report["valid"] = epoch(net, batches(valid, args.microbatch), perceptual, 123, params, ema, profile)
+            report["valid"] = epoch(net, batches(valid, args.microbatch), objective, 123, params, ema)
         target = args.output / f"epoch_{number:03d}"
         print(json.dumps(report), flush=True)
         if number % 5 == 0:

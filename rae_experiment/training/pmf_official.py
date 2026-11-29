@@ -30,9 +30,9 @@ PROFILES = {
 
 
 @contextmanager
-def upstream_imports(root):
+def upstream_imports(root, *extra):
     # Both upstream branches use absolute imports named models and utils.
-    prefixes = {"models", "utils"}
+    prefixes = {"models", "utils", *extra}
     saved = {k: sys.modules.pop(k) for k in list(sys.modules) if k.split(".")[0] in prefixes}
     sys.path.insert(0, str(root))
     try:
