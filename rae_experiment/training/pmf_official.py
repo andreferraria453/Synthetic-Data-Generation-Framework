@@ -48,11 +48,20 @@ def upstream_imports(root):
 def load_model(torch_root, checkpoint, profile):
     from flax.training import checkpoints
     from flax.traverse_util import flatten_dict
+    from orbax.checkpoint import PyTreeCheckpointer
 
     with upstream_imports(torch_root):
         architecture = importlib.import_module("models.pmfDiT")
     net = getattr(architecture, profile.model)(eval_mode=False)
-    state = checkpoints.restore_checkpoint(str(checkpoint), target=None)
+    markers = ("_METADATA", "manifest.ocdbt", "_sharding", "checkpoint")
+    if checkpoint.is_dir() and any((checkpoint / name).is_file() for name in markers):
+        checkpointer = PyTreeCheckpointer()
+        try:
+            state = checkpointer.restore(str(checkpoint))
+        finally:
+            checkpointer.close()
+    else:
+        state = checkpoints.restore_checkpoint(str(checkpoint), target=None)
     if not isinstance(state, dict) or "params" not in state or "ema_params" not in state:
         raise ValueError("Expected the extracted official full Flax checkpoint.")
     source = {".".join(path): value for path, value in flatten_dict(state["params"]["net"]).items()}
