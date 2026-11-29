@@ -1,0 +1,7 @@
+-r requirements.txt
+jax[cpu]==0.4.34
+flax==0.10.2
+orbax-checkpoint==0.6.4
+tensorstore==0.1.78
+lpips-j
+wandb
