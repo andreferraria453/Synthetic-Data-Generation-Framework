@@ -23,6 +23,10 @@ from . import pmf_official
 from .pmf_official import PROFILES, add_lora, load_model, load_perceptual, meanflow_loss
 
 
+# Checkpoints from e520eed use the same optimizer, EMA and effective objective.
+PREVIOUS_CODE_SHA256 = "4cbb5f40c9747869e63710c4ed5c1ba9dd7315abec317b3ea97c11c7437418d2"
+
+
 class RF100RGB(Dataset):
     def __init__(self, root, rows):
         self.paths = [root / row[0] for row in rows]
@@ -62,6 +66,9 @@ def generate(net, count, seed, batch_size, profile):
         y = torch.full((n,), 821, device=z.device, dtype=torch.long)
         u, _ = net(z, t, t, profile.omega * t, profile.guidance_min * t, profile.guidance_max * t, y)
         yield z - u  # Official one-step solver, t=1, r=0.
+        generated = offset + n
+        if generated % 100 == 0 or generated == count:
+            print(f"  Geração {generated}/{count}", flush=True)
 
 
 @contextmanager
@@ -83,6 +90,8 @@ def epoch(net, loader, perceptual, seed, parameters, ema, profile, optimizer=Non
     noise = rng(seed)
     sums = torch.zeros(4, device="cuda")
     seen = 0
+    stage = "Treino" if optimizer is not None else "Validação"
+    print(f"  {stage} 0/{len(loader.dataset)} imagens", flush=True)
     if optimizer:
         optimizer.zero_grad(set_to_none=True)
     for step, images in enumerate(loader):
@@ -109,8 +118,9 @@ def epoch(net, loader, perceptual, seed, parameters, ema, profile, optimizer=Non
                 optimizer.zero_grad(set_to_none=True)
                 with torch.no_grad():
                     torch._foreach_lerp_(ema, parameters, 0.001)
-            if (step + 1) % 50 == 0:
-                print(f"  {seen}/{len(loader.dataset)} imagens | loss {float(sums[0] / seen):.5f}", flush=True)
+        if seen // 25 != (seen - len(x)) // 25 or seen == len(loader.dataset):
+            print(f"  {stage} {seen}/{len(loader.dataset)} imagens | loss {float(sums[0] / seen):.5f}",
+                  flush=True)
     return dict(zip(("loss", "mse_u", "mse_v", "perceptual"), (sums / seen).tolist()))
 
 
@@ -204,9 +214,11 @@ def metrics(real, fake):
     from torch_fidelity import calculate_metrics
     from transformers import AutoModel
 
+    print("  Métricas: FID, IS e KID", flush=True)
     scores = calculate_metrics(input1=MetricImages(fake), input2=MetricImages(real), cuda=True,
                                isc=True, fid=True, kid=True, kid_subset_size=min(100, len(real)),
                                batch_size=8, rng_seed=42, verbose=False)
+    print("  Métricas: FD-DINOv2", flush=True)
     encoder = AutoModel.from_pretrained("facebook/dinov2-base").cuda().eval()
     scores["fd_dinov2"] = frechet(dinov2_features(encoder, real), dinov2_features(encoder, fake))
     return {k: float(v) for k, v in scores.items()}
@@ -274,7 +286,8 @@ def main():
     start = 0
     if args.resume:
         state = torch.load(args.resume, map_location="cpu", weights_only=True)
-        if (state["protocol"] != signature or tuple(state["online"]) != tuple(adapters)
+        if (state["protocol"] not in (signature, signature | {"code_sha256": PREVIOUS_CODE_SHA256})
+                or tuple(state["online"]) != tuple(adapters)
                 or tuple(state["ema"]) != tuple(adapters)):
             raise ValueError("Checkpoint protocol or adapter names do not match.")
         with torch.no_grad():
@@ -303,6 +316,7 @@ def main():
             with use_ema(params, ema):
                 net.eval()
                 count = 1000 if number % 10 == 0 else 16
+                print(f"  Geração 0/{count}", flush=True)
                 fake = torch.cat([pixels(x).cpu() for x in generate(net, count, 456, 2, profile)])
             save_image(fake[:16].float() / 255, target.with_suffix(".png"), nrow=4)
             if number % 10 == 0:

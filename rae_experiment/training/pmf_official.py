@@ -197,6 +197,7 @@ def meanflow_loss(net, x, perceptual, rng, diagonal, dropped, seed, profile):
     error_u = (u + wide(t - r) * derivative - target_v).square().flatten(1).sum(1)
     error_v = (v - target_v).square().flatten(1).sum(1)
     balanced = (error_u / (error_u.detach() + 0.01) + error_v / (error_v.detach() + 0.01)).mean()
-    aux = perceptual(z - wide(t) * u, x, t, seed)
+    aux = (perceptual(z - wide(t) * u, x, t, seed)
+           if (t < profile.perceptual_max_t).any().item() else x.new_zeros(()))
     return balanced + aux, torch.stack((error_u.mean() / x[0].numel(),
                                          error_v.mean() / x[0].numel(), aux.detach()))
