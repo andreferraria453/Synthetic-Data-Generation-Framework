@@ -24,10 +24,11 @@ from . import pmf_torch_backend
 from .pmf_official import PROFILES, add_lora, load_model, load_perceptual, meanflow_loss
 
 
-# Checkpoints from e520eed use the same optimizer, EMA and effective objective.
+# Earlier compatible revisions use the same optimizer, EMA and effective objective.
 PREVIOUS_CODE_SHA256 = (
     "4cbb5f40c9747869e63710c4ed5c1ba9dd7315abec317b3ea97c11c7437418d2",
     "07a27b564e0912d4ae2116c72ec74857d1c4cf4f02334be5b8e558ba836152db",
+    "c579d4232efa09166a656b6152262f12b6f778d463bceaee7b8ef98305742a30",
 )
 
 
@@ -305,10 +306,11 @@ def main():
     start = 0
     if args.resume:
         state = torch.load(args.resume, map_location="cpu", weights_only=True)
-        compatible = [signature]
-        if args.jax_repo:
-            compatible.extend(signature | {"code_sha256": old} for old in PREVIOUS_CODE_SHA256)
-        if (state["protocol"] not in compatible
+        saved_protocol = state["protocol"]
+        # Microbatch changes only how the effective batch of 16 is split.
+        compatible = signature | {"microbatch": saved_protocol["microbatch"]}
+        if (saved_protocol["code_sha256"] not in (signature["code_sha256"], *PREVIOUS_CODE_SHA256)
+                or saved_protocol != compatible | {"code_sha256": saved_protocol["code_sha256"]}
                 or tuple(state["online"]) != tuple(adapters)
                 or tuple(state["ema"]) != tuple(adapters)):
             raise ValueError("Checkpoint protocol or adapter names do not match.")
@@ -318,6 +320,9 @@ def main():
                 avg.copy_(state["ema"][name])
         optimizer.load_state_dict(state["optimizer"])
         start = state["epoch"] + 1
+        if saved_protocol["microbatch"] != args.microbatch:
+            print(f"Retoma com microbatch {saved_protocol['microbatch']} → {args.microbatch} "
+                  "(batch efetivo 16)", flush=True)
     elif (args.output / "epoch_000.pt").exists():
         raise FileExistsError("Use --resume or select a new output directory.")
 
